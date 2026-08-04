@@ -53,7 +53,7 @@ test('reports an outdated skill with its scope', async () => {
 		const v = h.checker.check()
 		assert.strictEqual(v.skills.outdated.length, 1)
 		assert.strictEqual(v.skills.outdated[0].skill, 'acme/a')
-		assert.strictEqual(v.skills.outdated[0].scope, 'local')
+		assert.deepStrictEqual(v.skills.outdated[0].installs, [{ scope: 'local', installed: '1.0.0' }])
 	} finally { h.cleanup() }
 })
 
@@ -116,7 +116,7 @@ test('a watched skill installed globally is not missing when the project lacks i
 })
 
 test('an empty watch array is rejected at construction', () => {
-	assert.throws(() => harness({ watch: [] }).checker, /empty array/i)
+	assert.throws(() => create_checker({ name: "x", scopes: [{ id: "local", root: "/tmp" }], list_installed: async () => ({}), check_registry: async () => ({}), watch: [] }), /empty array/i)
 })
 
 // ─── Staleness ───────────────────────────────────────────────────────────────────
@@ -185,7 +185,7 @@ test('invalidate is silent when handed an unknown root', async () => {
 
 test('an adapter that throws leaves the previous verdict intact and never escapes', async () => {
 	let blow_up = false
-	const h = harness({ check_registry: async (names) => { if (blow_up) throw new Error('registry down'); return h.state.registry } })
+	const h = harness({ check_registry: async (_names) => { if (blow_up) throw new Error('registry down'); return h.state.registry } })
 	try {
 		h.state.installed.local = { 'acme/a': { version: '1.0.0', revision: 'a1' } }
 		h.state.registry = { 'acme/a': { latest_version: '2.0.0', revision: 'a2' } }

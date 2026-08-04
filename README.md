@@ -80,7 +80,14 @@ lets it work with any of them. You supply two functions:
 commit, a content hash, a build id. Optional but recommended: it catches a republish that
 reused the same version string, which a version comparison cannot see.
 
-**`check_registry(names, scope)`** → what the registry currently has:
+> **Return `{}` for a lock file that does not exist — do not throw.** "No lock yet" means
+> "no skills installed here", which is a perfectly good answer and the normal state of the
+> global scope on a fresh machine. A scope that throws instead is treated as *unable to
+> report*, and since `missing` requires every scope to report (see above), an adapter that
+> throws `ENOENT` will suppress the missing-skill nudge indefinitely. Reserve throwing for
+> a lock you genuinely could not read.
+
+**`check_registry(names, { id, root, signal })`** → what the registry currently has:
 
 ```js
 { 'owner/name': { latest_version: '2.0.0', revision: 'def456', unavailable: false } }
@@ -88,6 +95,16 @@ reused the same version string, which a version comparison cannot see.
 
 Set `unavailable: true` for anything you couldn't answer for — auth denied, deleted,
 rate-limited. It is treated as *no verdict*, never as "up to date".
+
+**Pass the `signal` through to your `fetch`.** The refresh isn't awaited, but a pending
+socket is a live handle: Node will not exit until it settles, so an unbounded adapter
+stops costing latency and starts costing the user wall-clock at the end of every command.
+The signal aborts after `timeout_ms`.
+
+```js
+check_registry: async (names, { signal }) =>
+  (await fetch(url, { signal, method: 'POST', body: JSON.stringify({ names }) })).json()
+```
 
 ### Only a registry advance counts as drift
 
@@ -128,6 +145,11 @@ Three things worth knowing:
 A watched skill that isn't installed anywhere appears in `verdict.skills.missing`, never
 in `outdated` — "not installed" needs an install prompt, not an update nudge.
 
+`missing` is only ever reported when **every** configured scope reported in. If one
+scope's probe failed, "absent from the scopes I heard from" is not "absent everywhere",
+and claiming otherwise would tell the user to install something they already have. On
+incomplete coverage the field stays empty — same principle as an expired verdict.
+
 > **Known limitation.** If a watched skill *moves coordinates* (owner rename, transfer),
 > an exact-match allowlist stops watching it and the nudge goes quiet. This package can't
 > detect forwarding generically. If your registry supports it, resolve the current
@@ -163,6 +185,11 @@ create_checker({
 It shares the same cache and refresh clock as the skill check, so the two can't disagree
 or double-nudge.
 
+Both fields are validated at construction and a malformed `self` throws. `self.current` is
+almost always `require('./package.json').version`, and a typo'd key or a stripped field
+would otherwise switch the check off permanently and silently. Omitting `self` is the
+supported way to not have one.
+
 ## The verdict
 
 `check()` returns `null` when there is nothing to say, or:
@@ -170,18 +197,62 @@ or double-nudge.
 ```js
 {
   skills: {
-    outdated: [{ skill: 'owner/name', installed: '1.0.0', latest: '2.0.0', scope: 'local' }],
+    outdated: [{
+      skill: 'owner/name',
+      latest: '2.0.0',
+      installs: [                                  // every stale copy, one per scope
+        { scope: 'local',  installed: '1.0.0' },
+        { scope: 'global', installed: '0.9.0' }
+      ]
+    }],
     missing:  ['owner/watched-but-not-installed'],
-    scopes:   ['local', 'global']
+    scopes:   ['local', 'global'],
+    coverage: { reported: ['local', 'global'], expected: ['local', 'global'], complete: true }
   },
   self: { update_available: true, current: '1.0.0', latest: '1.2.0' }
 }
 ```
 
-`format(verdict)` returns ready-to-print lines for the common case. If your CLI has a
-structured output contract, emit the verdict object into it instead — but derive **both**
-faces from the same verdict, or your human banner and your machine-readable warning will
-eventually disagree about the same install.
+One skill is one entry even when it is stale in several scopes — it is one concern — but
+every stale copy survives in `installs`, because **one update run writes one scope**.
+Collapsing them would print a command that fixes one copy and leaves the other, so the
+nudge returns unchanged next run and reads as though the command did nothing.
+
+### Health vs news
+
+`check()` answers "is there news for the user". `diagnostics()` answers "is the checker
+actually seeing everything" — and answers it *regardless* of whether there is news:
+
+```js
+checker.diagnostics()
+// { coverage: { reported: ['local'], expected: ['local','global'], complete: false },
+//   configured_scopes: ['local','global'], cache_path: '…', disabled: false }
+```
+
+These are deliberately separate. `check()` returns `null` when there is nothing to report
+— which is exactly what a host sees when a scope's adapter throws on every run and
+suppresses the `missing` claim permanently. Coverage hanging off the verdict would be
+invisible in precisely the case worth noticing. `diagnostics()` schedules nothing.
+
+`format(verdict, opts)` returns ready-to-print lines for the common case — one per thing
+the verdict actually reports (self-update, drift, missing). If your CLI has a structured
+output contract, emit the verdict object into it instead — but derive **both** faces from
+the same verdict, or your human banner and your machine-readable warning will eventually
+disagree about the same install.
+
+```js
+checker.format(verdict, {
+  update_command: 'npx my-cli update',              // prefixes the drift line
+  install_skill_command: 'npx my-cli skills add',   // prefixes the missing line
+  install_command: 'npm i -g my-cli',               // prefixes the self-update line
+  scope_flags: { global: '-g' }                     // appended per scope on the drift line
+})
+```
+
+`scope_flags` matters when one update run writes one scope: the skills are grouped by the
+scope they were found in, and each group gets the flag your CLI uses to address that
+scope. Individual renderers (`format_skill_drift`, `format_missing_skills`,
+`format_self_update`) are exported too, if you want to place them yourself.
 
 ## Options
 
@@ -197,7 +268,15 @@ eventually disagree about the same install.
 | `max_age_ms` | 7 days | Past this, nothing is reported at all |
 | `disabled` | `null` | Fn returning a boolean, or an env var name checked for `'1'` |
 | `cache_dir` | XDG / `~/.config/<name>` | Override the cache location |
+| `timeout_ms` | 5000 | Abort bound on the built-in npm probe |
+| `fetch_impl` | `globalThis.fetch` | Injectable fetch, for the built-in npm probe |
+| `fetch_latest_version` | `null` | Replace the npm probe entirely: `async (pkg) => '1.2.3'` |
 | `now` | `Date.now` | Injectable clock, for tests |
+
+The cache lives at `$XDG_CONFIG_HOME/<name>/drift-check.json`, falling back to
+`~/.config/<name>/drift-check.json`. That fallback applies on Windows too, where
+`~/.config` is not the native convention — it works, but if you care, pass `cache_dir`
+explicitly (e.g. `%APPDATA%`).
 
 ### Scope keys and where you resolve `root`
 
@@ -213,6 +292,20 @@ For checking your CLI's own npm version alone,
 [`update-notifier`](https://github.com/yeoman/update-notifier) is mature and widely
 deployed — use it. This package exists for the *skills* half, which it doesn't cover, and
 folds in the self-check only so both share one cache and one schedule.
+
+## Contributing
+
+This package is developed test-first, and the rules are not optional — it ships inside
+other people's CLIs from a version that cannot be hot-fixed. See
+**[CLAUDE.md](CLAUDE.md)** before changing anything.
+
+```bash
+npm run verify   # lint + tests + coverage floor — the gate
+npm test         # tests only (Node 18/20/22)
+```
+
+Coverage floor is **100% of lines**, enforced. Every change starts with a test that was
+watched fail first.
 
 ## License
 

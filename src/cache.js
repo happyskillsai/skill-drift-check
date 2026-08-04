@@ -19,8 +19,13 @@ const CACHE_VERSION = 1
 
 const cache_path = ({ name, cache_dir }) => {
 	if (cache_dir) return path.join(cache_dir, `${name}-drift-check.json`)
-	const base = process.env.XDG_CONFIG_HOME
-		? path.join(process.env.XDG_CONFIG_HOME, name)
+	// The XDG spec says a RELATIVE XDG_CONFIG_HOME must be ignored. Honouring one would
+	// resolve the cache against the working directory, giving every directory the user
+	// runs from its own cache — so every run is a cold start and no verdict is ever shown
+	// twice. Silent, permanent non-reporting from one stray env var.
+	const xdg = process.env.XDG_CONFIG_HOME
+	const base = (xdg && path.isAbsolute(xdg))
+		? path.join(xdg, name)
 		: path.join(os.homedir(), '.config', name)
 	return path.join(base, 'drift-check.json')
 }
@@ -72,16 +77,16 @@ const write_self = (opts, latest) => {
 //
 // Never creates the file, and swallows everything. This runs inside somebody else's
 // lock-write path; it is advisory and must not be able to fail it.
+// No try/catch here on purpose: `read_raw` and `write_raw` each swallow their own
+// failures, so nothing between them can throw. A wrapper catch would be unreachable
+// code that reads as protection — worse than no protection, because it invites the
+// next editor to assume a safety net that never fires.
 const invalidate_scope = (opts, key) => {
-	try {
-		const data = read_raw(opts)
-		if (!data || !data.scopes || !(key in data.scopes)) return false
-		delete data.scopes[key]
-		write_raw(opts, data)
-		return true
-	} catch {
-		return false
-	}
+	const data = read_raw(opts)
+	if (!data || !data.scopes || !(key in data.scopes)) return false
+	delete data.scopes[key]
+	write_raw(opts, data)
+	return true
 }
 
 module.exports = { cache_path, read_raw, write_scope, write_self, invalidate_scope, CACHE_VERSION }

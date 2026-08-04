@@ -10,7 +10,10 @@
 		"LICENSE"
 	],
 	"scripts": {
-		"test": "node --test \"src/**/*.test.js\""
+		"test": "node --test",
+		"test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=100 --test-coverage-branches=95 --test-coverage-functions=95",
+		"lint": "eslint .",
+		"verify": "npm run lint && npm run test:coverage"
 	},
 	"keywords": [
 		"ai-agent",
@@ -37,5 +40,10 @@
 	},
 	"dependencies": {
 		"semver": "^7.6.0"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"eslint": "^10.8.0",
+		"globals": "^17.9.0"
 	}
 }
