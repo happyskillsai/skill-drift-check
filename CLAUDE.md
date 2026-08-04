@@ -1,4 +1,4 @@
-# skill-drift-check — working rules
+# @happyskillsai/skill-drift-check — working rules
 
 Read this before changing anything in this repo.
 

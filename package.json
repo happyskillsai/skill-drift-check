@@ -1,5 +1,5 @@
 {
-	"name": "skill-drift-check",
+	"name": "@happyskillsai/skill-drift-check",
 	"version": "0.1.0",
 	"description": "Passive, non-blocking drift detection for AI agent skills installed alongside a CLI — tells the user when their installed skills (and optionally the CLI itself) have fallen behind the registry, without ever making them wait on the network.",
 	"main": "src/index.js",
@@ -27,6 +27,9 @@
 	],
 	"author": "Nicolas Dao",
 	"license": "BSD-3-Clause",
+	"publishConfig": {
+		"access": "public"
+	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/happyskillsai/skill-drift-check.git"

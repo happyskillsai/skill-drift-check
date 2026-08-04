@@ -1,4 +1,4 @@
-# skill-drift-check
+# @happyskillsai/skill-drift-check
 
 Passive drift detection for AI agent skills installed alongside a CLI.
 
@@ -12,7 +12,7 @@ This package is the missing half: it tells the user their installed skills have 
 behind, without ever making them wait for the answer.
 
 ```bash
-npm install skill-drift-check
+npm install @happyskillsai/skill-drift-check
 ```
 
 ## The shape of the problem
@@ -47,7 +47,7 @@ coherent answer rather than two banners racing on the same stderr.
 ## Quick start
 
 ```js
-const { create_checker } = require('skill-drift-check')
+const { create_checker } = require('@happyskillsai/skill-drift-check')
 
 const checker = create_checker({
   name: 'my-cli',                       // namespaces the cache file
@@ -123,7 +123,7 @@ other tools.
 ```js
 create_checker({
   name: 'instant-canvas',
-  watch: ['cloudlesslabs/instant-canvas'],   // one, or several
+  watch: ['happyskillsai/instant-canvas'],   // one, or several
   // ...
 })
 ```
