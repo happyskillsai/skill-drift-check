@@ -2,6 +2,7 @@ const fs = require('fs')
 const path = require('path')
 const cache = require('./cache')
 const { create_watch, apply_watch } = require('./watch')
+const { create_stamper } = require('./stamp')
 const { evaluate_scope, merge_scopes } = require('./verdict')
 const { default_fetch_latest, evaluate_self } = require('./self_check')
 const { format, format_skill_drift, format_missing_skills, format_self_update } = require('./format')
@@ -72,6 +73,7 @@ const create_checker = (options = {}) => {
 		list_installed,
 		check_registry,
 		watch,
+		invalidate_on = null,
 		self = null,
 		ttl_ms = DEFAULT_TTL_MS,
 		max_age_ms = DEFAULT_MAX_AGE_MS,
@@ -108,6 +110,7 @@ const create_checker = (options = {}) => {
 	}
 
 	const watcher = create_watch(watch)
+	const stamper = create_stamper(invalidate_on)
 	const opts = { name, cache_dir, now }
 
 	const is_disabled = () => {
@@ -130,6 +133,14 @@ const create_checker = (options = {}) => {
 	const refresh_scope = (scope, root, key) => {
 		;(async () => {
 			const started_at = generation_of(key)
+
+			// Stamped BEFORE the lock is read, never after the probe returns. This function
+			// reads the lock, waits on a network round-trip, then writes — and an update
+			// landing inside that window would otherwise be stamped as though the probe had
+			// seen it, freezing a verdict describing a lock nobody has any more. Stamping
+			// early costs at worst one redundant refresh; stamping late costs correctness.
+			const stamp = stamper ? stamper.of(root) : null
+
 			const installed = apply_watch(await list_installed({ id: scope.id, root }), watcher)
 			const names = Object.keys(installed)
 
@@ -151,7 +162,7 @@ const create_checker = (options = {}) => {
 			// that no longer exists — drop it rather than write it.
 			if (generation_of(key) !== started_at) return
 
-			cache.write_scope(opts, key, evaluate_scope({ installed, registry, watch: watcher }))
+			cache.write_scope(opts, key, { ...evaluate_scope({ installed, registry, watch: watcher }), stamp })
 		})().catch(() => {})
 	}
 
@@ -189,7 +200,20 @@ const create_checker = (options = {}) => {
 				const age = entry && entry.checked_at ? now() - entry.checked_at : Infinity
 
 				reachable_ids.push(scope.id)
-				if (refresh && age > ttl_ms) refresh_scope(scope, root, key)
+
+				// The lock this entry was derived from has changed since. The entry is not
+				// merely old, it is a claim already known to be wrong — it would name skills
+				// the user just updated, or offer to update one they just removed. Withheld
+				// AND re-probed on the spot, because waiting out the ttl would leave the host
+				// silent for up to a day at the exact moment its answer changed.
+				//
+				// Costs a `stat` per configured path per scope on a synchronous path every
+				// host command runs. That is the price of the whole feature, and it is only
+				// paid by hosts that asked for it.
+				const stale_lock = !!(stamper && entry && entry.stamp !== stamper.of(root))
+
+				if (refresh && (stale_lock || age > ttl_ms)) refresh_scope(scope, root, key)
+				if (stale_lock) continue
 				if (age > max_age_ms) continue          // too old to stand for the present
 				if (entry) contributions.push({ scope: scope.id, entry })
 			} catch {

@@ -156,19 +156,15 @@ const { create_checker } = require('@happyskillsai/skill-drift-check')
 const SKILL = 'acme/writer'
 const LOCK = ['.agents', 'skills-lock.json']
 
-const scope_roots = () => [
-  { id: 'local',  root: find_project_root() },        // walk UP to your project marker
-  { id: 'global', root: os.homedir() }
-].filter(s => !!s.root)
-
 const checker = create_checker({
   name: 'my-cli',
   scopes: [
-    { id: 'local',  root: () => find_project_root() },
+    { id: 'local',  root: () => find_project_root() },   // walk UP to your project marker
     { id: 'global', root: () => os.homedir() }
   ],
 
   watch: [SKILL],                                     // ask about ours, never the user's other forty
+  invalidate_on: [LOCK.join('/')],                    // somebody else writes this; notice when they do
 
   // Absent lock => {}, never a throw. A throw here suppresses the missing nudge forever.
   list_installed: async ({ root }) => {
@@ -203,7 +199,6 @@ const FORMAT_OPTS = {
 
 // Top of your command dispatch, before any command runs.
 const report_drift = () => {
-  sync_lock_stamps(checker, scope_roots())            // see "When you don't own the lock writer"
   const verdict = checker.check()
   if (!verdict) return
   for (const line of checker.format(verdict, FORMAT_OPTS))
@@ -283,47 +278,52 @@ not — a single-product CLI ships one companion skill and some other tool insta
 the HappySkills ecosystem `skills-lock.json` is written by HappySkills, never by the CLI
 integrating this package. There is no call site to put `invalidate()` in.
 
-**Detect the change instead of being told about it.** Stamp each scope's lock file and
-compare on every run, before you call `check()`:
+**Name the lock and let the checker detect the change instead.** `invalidate_on` takes
+paths resolved against *each* scope root, so one entry covers every scope:
 
 ```js
-const STAMPS = path.join(os.homedir(), '.config', 'my-cli', 'lock-stamps.json')
-
-const stamp_of = (file) => {
-  try { const s = fs.statSync(file); return `${s.mtimeMs}:${s.size}` }
-  catch { return 'absent' }        // an absent lock is a state too — uninstall must invalidate
-}
-
-const sync_lock_stamps = (checker, scopes) => {
-  let stamps = {}
-  try { stamps = JSON.parse(fs.readFileSync(STAMPS, 'utf8')) } catch { /* absent or corrupt */ }
-
-  let dirty = false
-  for (const { id, root } of scopes) {
-    const key = `${id}:${root}`
-    const next = stamp_of(path.join(root, '.agents', 'skills-lock.json'))
-    if (stamps[key] === next) continue
-
-    // Record on a FIRST sighting; invalidate only on a move. There is nothing to
-    // invalidate against the first time, and dropping the cache here throws away the
-    // verdict the previous run's probe just warmed — which reads as "the checker never
-    // works" and is invisible from outside.
-    if (stamps[key] !== undefined) checker.invalidate(root, id)
-    stamps[key] = next
-    dirty = true
-  }
-
-  if (!dirty) return
-  try {
-    fs.mkdirSync(path.dirname(STAMPS), { recursive: true })
-    fs.writeFileSync(STAMPS, JSON.stringify(stamps))
-  } catch { /* advisory — must never fail the command it rode in on */ }
-}
+create_checker({
+  scopes: [
+    { id: 'local',  root: () => find_project_root() },
+    { id: 'global', root: () => os.homedir() }
+  ],
+  invalidate_on: ['.agents/skills-lock.json'],   // resolved under each root above
+  // ...
+})
 ```
 
-Size is paired with mtime because mtime granularity is coarse enough on some filesystems
-that two writes in the same tick are indistinguishable. If your lock carries its own
-content hash, use that instead — it is strictly better than both.
+The checker stamps those files at the moment it records a verdict, stores the stamp with
+the verdict, and re-stamps on every `check()`. When a stamp stops matching, that scope's
+verdict is withheld **and** a fresh probe is scheduled immediately rather than at the next
+`ttl_ms` — waiting out the ttl would leave the host silent for up to a day at the exact
+moment its answer changed.
+
+What that buys you, and what each piece prevents:
+
+- **The stamp is mtime *and* size.** mtime alone misses two writes inside one filesystem
+  tick; size alone misses a same-length edit, which is exactly what swapping a version
+  string in place looks like.
+- **An absent file is a state, not an error.** A deleted lock stamps as `absent` and
+  therefore counts as a change — otherwise an uninstall would leave the last verdict
+  nudging you to update a skill that is gone.
+- **The stamp is taken before the lock is read, not after the probe returns.** A refresh
+  reads the lock, waits on a network round-trip, then writes. An update landing inside that
+  window would otherwise be stamped as though the probe had seen it, freezing a verdict
+  that describes a lock nobody has any more.
+- **The stamp lives with the verdict, not in a side-car file.** This is the trap in the
+  obvious hand-rolled version: a side-car has no prior value the first time it runs, so it
+  reads "no stamp" as "changed" and clears a cache that was just warmed. Here, no cached
+  verdict means there is nothing to compare and nothing to drop — the question cannot be
+  asked in the first place.
+- **`invalidate_on: []` throws**, for the same reason `watch: []` does.
+
+The cost is one `stat` per configured path per scope, on a synchronous path that runs on
+every host command — and it is only paid by hosts that ask for it.
+
+If you *do* own the lock writer, keep calling `invalidate()`: it is exact where this is
+inferred, and it acts at the moment of the write rather than waiting for the next `check()`
+to notice. The two compose fine; use both if some of your scopes are written by you and
+some are not.
 
 ## Checking the CLI itself
 
@@ -541,6 +541,7 @@ so no request is made from any path.
 | `list_installed` | *required* | Adapter → installed skills for a scope |
 | `check_registry` | *required* | Adapter → current registry state |
 | `watch` | *all skills* | Allowlist of `owner/name`; `[]` throws |
+| `invalidate_on` | `null` | Lock paths, per scope root — drop a verdict when they change; `[]` throws |
 | `self` | `null` | `{ package_name, current }` to also check the CLI |
 | `ttl_ms` | 24 h | How long before a background refresh is triggered |
 | `max_age_ms` | 7 days | Past this, nothing is reported at all |
@@ -579,6 +580,7 @@ them apart. Three of these mean you are fine; four mean something needs attentio
 | it never warms across many runs | **Your commands exit before the probe lands** | A slow or long-running command warms it; a fast one doesn't. See [above](#will-your-commands-live-long-enough) |
 | everything is genuinely current | **Working correctly** | `diagnostics().coverage.complete === true` and the cache file has a recent `checked_at` |
 | the machine has been offline for over a week | **The verdict expired past `max_age_ms`** — deliberate silence | A confident week-old claim would be worse. It recovers on the first successful probe |
+| a lock was just installed, updated or removed | **`invalidate_on` dropped the verdict**, because it described the lock that just changed | Correct, and self-healing: a probe is already scheduled, so the next run reports again |
 | a watched skill is never reported missing | **A scope's adapter is throwing**, so coverage is incomplete and the claim is suppressed | `diagnostics().coverage.complete === false` |
 | one scope never contributes anything | **That scope's `root()` threw or returned a non-string**, so it is skipped entirely | An id in `diagnostics().configured_scopes` that never appears in `coverage.expected` |
 | nothing is ever reported, anywhere | **The kill switch is on** | `diagnostics().disabled === true` |

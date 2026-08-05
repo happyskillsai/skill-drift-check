@@ -12,8 +12,16 @@ const path = require('path')
 //
 // Shape:
 //   { version: 1,
-//     scopes: { "<scope key>": { outdated: [...], missing: [...], checked_at: <ms> } },
+//     scopes: { "<scope key>": { outdated: [...], missing: [...], checked_at: <ms>,
+//                                stamp: "<lock fingerprint>" | null } },
 //     self:   { latest: "1.2.3", checked_at: <ms> } }
+//
+// `stamp` records the state of the files named by `invalidate_on` at the moment the entry
+// was derived, so a lock written by somebody else can be noticed on the next read. It is
+// deliberately NOT a cache version bump: an entry from before it existed has no stamp,
+// which reads as a mismatch, which withholds that entry and re-probes. Self-healing at a
+// cost of one refresh — where bumping the version would discard every user's whole cache
+// to buy exactly the same outcome.
 
 const CACHE_VERSION = 1
 

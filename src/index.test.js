@@ -181,6 +181,205 @@ test('invalidate is silent when handed an unknown root', async () => {
 	} finally { h.cleanup() }
 })
 
+// ─── Passive invalidation (invalidate_on) ────────────────────────────────────────
+//
+// For the integrator who does NOT own the lock writer — which is most of them — there is
+// no call site to put `invalidate()` in. These cover detecting the change instead.
+
+const LOCK = '.agents/skills-lock.json'
+
+// Like `harness`, but the scope directories exist BEFORE the first check so every run
+// resolves the same canonical root (on macOS /var/… realpaths to /private/var/…, and a
+// directory that appears mid-test would silently change the cache key).
+const lock_harness = (overrides = {}) => {
+	const h = harness({ invalidate_on: [LOCK], ...overrides })
+	for (const id of ['proj', 'home']) fs.mkdirSync(path.join(h.dir, id), { recursive: true })
+	h.write_lock = (id, body) => {
+		const file = path.join(h.dir, id, LOCK)
+		fs.mkdirSync(path.dirname(file), { recursive: true })
+		fs.writeFileSync(file, body)
+	}
+	h.rm_lock = (id) => fs.rmSync(path.join(h.dir, id, LOCK), { force: true })
+	return h
+}
+
+const drifting = (h) => {
+	h.state.installed.local = { 'acme/a': { version: '1.0.0', revision: 'a1' } }
+	h.state.registry = { 'acme/a': { latest_version: '2.0.0', revision: 'a2' } }
+}
+
+test('invalidate_on drops a cached verdict when the watched lock changes', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check(), 'precondition: a verdict is cached')
+
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"2.0.0"}}}')
+		assert.strictEqual(h.checker.check(), null,
+			'the verdict described the lock that just changed, so it is a claim already known to be wrong')
+	} finally { h.cleanup() }
+})
+
+// THE negative control. Without it, an implementation that invalidates on every run —
+// permanently cold, never reporting anything — passes the test above.
+test('invalidate_on keeps the cached verdict while the lock is untouched', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check())
+		assert.ok(h.checker.check(), 'a second read of an unchanged lock still reports')
+		assert.ok(h.checker.check(), 'and a third — the cache is not being dropped every run')
+	} finally { h.cleanup() }
+})
+
+// And the control proving it is `invalidate_on` doing the work, not something ambient.
+test('without invalidate_on, a changed lock does NOT drop the verdict', async () => {
+	const h = lock_harness({ invalidate_on: undefined })
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check())
+
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"2.0.0"}}}')
+		assert.ok(h.checker.check(), 'unconfigured means the previous behaviour is untouched')
+	} finally { h.cleanup() }
+})
+
+test('a lock deleted under us invalidates — an uninstall must not keep nudging', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"1.0.0"}}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check())
+
+		h.rm_lock('proj')
+		assert.strictEqual(h.checker.check(), null)
+	} finally { h.cleanup() }
+})
+
+test('a lock appearing where there was none invalidates', async () => {
+	const h = lock_harness()
+	try {
+		drifting(h)                                   // no lock file on disk at all yet
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check(), 'precondition: absent is a stampable state, not an error')
+
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"1.0.0"}}}')
+		assert.strictEqual(h.checker.check(), null, 'a first install is a change like any other')
+	} finally { h.cleanup() }
+})
+
+// The stamp is taken BEFORE the lock is read, never after the probe returns. A refresh
+// reads the lock, waits on a network round-trip, then writes — and an update landing in
+// that window would otherwise be stamped as though the probe had seen it, freezing a
+// verdict describing a lock nobody has now.
+test('a lock that changes mid-probe is not trusted on the next run', async () => {
+	let h
+	h = lock_harness({
+		list_installed: async ({ id }) => {
+			if (id === 'local') h.write_lock('proj', '{"skills":{"acme/a":{"version":"9.9.9"}}}')
+			return h.state.installed[id]
+		}
+	})
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.strictEqual(h.checker.check(), null,
+			'the probe answered about a lock that no longer exists — that answer is dropped, not shown')
+	} finally { h.cleanup() }
+})
+
+test('only the scope whose lock moved is dropped', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		h.write_lock('home', '{"skills":{}}')
+		h.state.installed.local = { 'acme/a': { version: '1.0.0', revision: 'a1' } }
+		h.state.installed.global = { 'acme/g': { version: '1.0.0', revision: 'g1' } }
+		h.state.registry = {
+			'acme/a': { latest_version: '2.0.0', revision: 'a2' },
+			'acme/g': { latest_version: '2.0.0', revision: 'g2' }
+		}
+		h.checker.check(); await settle()
+		assert.strictEqual(h.checker.check().skills.outdated.length, 2)
+
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"2.0.0"}}}')
+		const v = h.checker.check()
+		assert.strictEqual(v.skills.outdated.length, 1, 'the untouched scope still reports')
+		assert.strictEqual(v.skills.outdated[0].skill, 'acme/g')
+	} finally { h.cleanup() }
+})
+
+test('a stamp mismatch refreshes immediately rather than waiting out the ttl', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check())
+
+		h.write_lock('proj', '{"skills":{"acme/a":{"version":"1.0.0"}}}')
+		assert.strictEqual(h.checker.check(), null)   // entry withheld, refresh scheduled
+		await settle()                                 // ...and the clock has NOT moved
+		assert.ok(h.checker.check(), 're-probed on the spot instead of staying dark until the ttl')
+	} finally { h.cleanup() }
+})
+
+// A scope that cannot vouch for its own lock is a scope that did not report, so the
+// `missing` claim it would have supported has to stay suppressed.
+test('a stamp mismatch costs that scope its coverage', async () => {
+	const h = lock_harness({ watch: ['acme/w'] })
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		h.write_lock('home', '{"skills":{}}')
+		h.checker.check(); await settle()
+		assert.deepStrictEqual(h.checker.check().skills.missing, ['acme/w'])
+
+		h.write_lock('proj', '{"skills":{"acme/other":{"version":"1.0.0"}}}')
+		assert.strictEqual(h.checker.check(), null, 'absent from the scopes I heard from is not absent everywhere')
+		assert.strictEqual(h.checker.diagnostics().coverage.complete, false)
+	} finally { h.cleanup() }
+})
+
+// The upgrade path every existing install takes: a cache written before stamps existed,
+// read by a version that has them. No stamp reads as a mismatch, so the entry is withheld
+// and re-probed — which is why this needed no cache version bump, and why nobody's cache
+// gets discarded to buy it.
+test('a cache entry predating stamps is withheld and re-probed, not trusted', async () => {
+	const h = lock_harness()
+	try {
+		h.write_lock('proj', '{"skills":{}}')
+		drifting(h)
+		h.checker.check(); await settle()
+		assert.ok(h.checker.check(), 'precondition: a stamped entry exists')
+
+		// Rewrite it in the shape the previous version wrote: no `stamp` field at all.
+		const file = h.checker.cache_path()
+		const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+		for (const k of Object.keys(raw.scopes)) delete raw.scopes[k].stamp
+		fs.writeFileSync(file, JSON.stringify(raw))
+
+		assert.strictEqual(h.checker.check(), null, 'an unstamped entry cannot vouch for its own lock')
+		await settle()
+		assert.ok(h.checker.check(), 'and it heals itself on the very next run')
+	} finally { h.cleanup() }
+})
+
+test('an empty invalidate_on array is rejected at construction', () => {
+	assert.throws(() => create_checker({
+		name: 'x', scopes: [{ id: 'local', root: '/tmp' }],
+		list_installed: async () => ({}), check_registry: async () => ({}),
+		invalidate_on: []
+	}), /empty array/i)
+})
+
 // ─── Failure handling ────────────────────────────────────────────────────────────
 
 test('an adapter that throws leaves the previous verdict intact and never escapes', async () => {
