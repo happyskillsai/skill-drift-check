@@ -4,3 +4,10 @@ node_modules/
 .env
 .env.*
 coverage/
+
+# Installed skill CONTENT — the equivalent of node_modules. Restorable from
+# skills-lock.json, which IS tracked, so `npx happyskills install` rebuilds this.
+# Committing it would drop dozens of unrelated skill directories into a package
+# people may read as a reference implementation.
+.agents/
+.claude/
