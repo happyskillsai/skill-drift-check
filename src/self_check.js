@@ -8,8 +8,13 @@ const semver = require('semver')
 // the same stderr. Sharing one scheduler means one refresh decision and one combined
 // verdict the host renders once.
 //
-// This check only earns its keep for a GLOBALLY installed CLI. Under `npx` the tool is
-// always latest by construction, so the host should simply not configure `self`.
+// Do NOT assume this is dead weight under `npx`. It is a genuine no-op only for
+// `npx pkg@latest`, which re-resolves the tag every run. A BARE `npx pkg` reuses whatever
+// cached install already satisfies the spec, so the first version a user ever ran stays
+// pinned indefinitely — and since the running process reports that pinned version,
+// comparing it against the registry is the only mechanism that can ever surface it. The
+// README said otherwise for one release and would have talked integrators out of the
+// half of this package that mattered most to them.
 
 const NPM_REGISTRY = 'https://registry.npmjs.org'
 
